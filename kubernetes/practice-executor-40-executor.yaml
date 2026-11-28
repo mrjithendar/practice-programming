@@ -15,14 +15,15 @@ data:
   # admission policy practice-sandbox-pods. gvisor-nonet adds gVisor where it is installed (scripts/install-gvisor-mk4.sh).
   EXECUTOR_RUNTIME_CLASS: ""
   EXECUTOR_SANDBOX_SERVICE_ACCOUNT: practice-sandbox
-  EXECUTOR_IMAGE_PULL_SECRET: harbor-pull
+  # Empty: the sandbox image is public on ghcr.io, so sandbox pods need no pull secret.
+  EXECUTOR_IMAGE_PULL_SECRET: ""
   EXECUTOR_DISPATCHER_CONCURRENCY: "4"
   EXECUTOR_PER_USER_CONCURRENCY: "2"
   EXECUTOR_PER_USER_PER_MINUTE: "30"
   EXECUTOR_MAX_QUEUE: "200"
   # Runtime id → sandbox image (ids must match Admin → Python practice → Runtimes). Always :latest; the dispatcher
   # starts sandbox pods with imagePullPolicy Always, and CI moves :latest on every release.
-  EXECUTOR_RUNTIMES: '{"python-3.13": "registry.jithendar.com/jithendar/practice-sandbox:latest"}'
+  EXECUTOR_RUNTIMES: '{"python-3.13": "ghcr.io/mrjithendar/practice-sandbox:latest"}'
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -43,11 +44,10 @@ spec:
       serviceAccountName: practice-api
       automountServiceAccountToken: false
       enableServiceLinks: false
-      imagePullSecrets: [{ name: harbor-pull }]
       securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: api
-          image: registry.jithendar.com/jithendar/practice-executor:latest
+          image: ghcr.io/mrjithendar/practice-executor:latest
           # Said out loud: the default is Always only for :latest, and CI sets this image to pr-<number>.
           imagePullPolicy: Always
           command: ["python", "-m", "app.main"]
@@ -84,11 +84,10 @@ spec:
     spec:
       serviceAccountName: practice-dispatcher
       enableServiceLinks: false
-      imagePullSecrets: [{ name: harbor-pull }]
       securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: dispatcher
-          image: registry.jithendar.com/jithendar/practice-executor:latest
+          image: ghcr.io/mrjithendar/practice-executor:latest
           # Said out loud: the default is Always only for :latest, and CI sets this image to pr-<number>.
           imagePullPolicy: Always
           command: ["python", "-m", "app.dispatcher"]

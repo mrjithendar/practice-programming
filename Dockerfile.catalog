@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # practice-catalog: the generated problem catalogs, one folder per language (python/catalog.generated.json; more
 # languages later). No Node, no build: busybox only provides `cp`. Pushed by .github/workflows/ci.yml as
-# registry.jithendar.com/jithendar/practice-catalog:latest.
+# ghcr.io/mrjithendar/practice-catalog:latest.
 #
 # A site that serves the practice pages runs it as an init container that copies /catalog into an emptyDir mounted
 # in the web container (jithendar.com: /app/practice, with PRACTICE_CATALOG_PATH=/app/practice/python/catalog.generated.json);
