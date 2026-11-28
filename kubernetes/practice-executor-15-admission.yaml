@@ -100,8 +100,8 @@ spec:
         (has(object.metadata.labels) && 'app.kubernetes.io/name' in object.metadata.labels &&
          object.metadata.labels['app.kubernetes.io/name'] == 'practice-sandbox')
   validations:
-    - expression: "object.spec.containers.all(c, c.image.startsWith('registry.jithendar.com/jithendar/practice-sandbox'))"
-      message: "sandbox pods run the practice-sandbox image from registry.jithendar.com/jithendar"
+    - expression: "object.spec.containers.all(c, c.image.startsWith('ghcr.io/mrjithendar/practice-sandbox'))"
+      message: "sandbox pods run the practice-sandbox image from ghcr.io/mrjithendar"
     - expression: "size(object.spec.containers) == 1"
       message: "sandbox pods have exactly one container"
     - expression: "object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop.exists(d, d == 'ALL') && !has(c.securityContext.capabilities.add))"

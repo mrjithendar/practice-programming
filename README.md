@@ -46,7 +46,7 @@ assume Python.
 
 ## Setup (once)
 
-Secrets `HARBOR_USERNAME`, `HARBOR_PASSWORD`, `MK4_CI_TOKEN`, `MK4_CI_APPLY_TOKEN`; variables `MK4_API_SERVER`,
+Secrets `MK4_CI_TOKEN`, `MK4_CI_APPLY_TOKEN`; variables `MK4_API_SERVER`,
 `MK4_CA_DATA`, `PRACTICE_EXECUTOR_DEPLOY`. `scripts/setup-ci-deployer.sh`, then `scripts/setup-ci-applier.sh`, set
 the cluster ones (`KUBE_CONTEXT=mk4`). They reuse the ServiceAccounts `github-ci-deployer` and `github-ci-applier`
 that jithendar.com sets up (and rotates) with its own scripts of the same names: run those first. First-time cluster steps: `setup-practice-runner.sh`.

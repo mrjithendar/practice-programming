@@ -66,15 +66,14 @@ browser ─► jithendar-com (Next.js)                       executor           
    (written for the old minikube mk4; it verifies the release checksums, adds the containerd handler `runsc-nonet`
    with `network = "none"` and restarts containerd node by node), then set `EXECUTOR_RUNTIME_CLASS: gvisor-nonet`
    in `kubernetes/practice-executor-40-executor.yaml`. *Not run by the agent.*
-2. **Images** `registry.jithendar.com/jithendar/practice-executor:latest` and `practice-sandbox:latest` live in
-   Harbor (tools repository, `deploy/minikube/harbor`). CI's secrets `HARBOR_USERNAME`/`HARBOR_PASSWORD` come from
-   the tools repository's `registry.py ci-robots`; merge to `master` so `.github/workflows/ci.yml` builds and pushes
-   them (and `practice-catalog:latest`).
+2. **Images** `ghcr.io/mrjithendar/practice-executor:latest` and `practice-sandbox:latest` live on GitHub's
+   container registry. Merge to `master` so `.github/workflows/ci.yml` builds and pushes them (and
+   `practice-catalog:latest`) with its own `GITHUB_TOKEN`. Each of the three packages must be **public** (organization
+   Packages → the package → Package settings → Change visibility): the cluster pulls them without a password.
 3. **Apply the manifests:** `scripts/manifests.sh | kubectl apply -f -` (namespace `jithendar`); the site's
    `kubernetes/80-ci-deployer.yaml` (jithendar.com) lets the CI account roll out the executor,
    then `scripts/create-practice-executor-secrets.sh mk4`: it creates `practice-executor-env` and writes
    `PRACTICE_EXECUTOR_URL`/`PRACTICE_EXECUTOR_TOKEN` into `jithendar-com-env` directly (nothing to copy by hand).
-   `harbor-pull` must exist in `jithendar` (tools `registry.py pull-secrets`); sandbox pods pull with it too.
 4. **Verify isolation:** `scripts/verify-practice-sandbox.sh` (with gVisor: `RUNTIME_CLASS=gvisor-nonet
    scripts/verify-practice-sandbox.sh`) must print PASS for every check (API server / kubelet / cluster DNS / site /
    Valkey / metadata / internet unreachable, DNS does not resolve, no token, non-root; with gVisor also its kernel
