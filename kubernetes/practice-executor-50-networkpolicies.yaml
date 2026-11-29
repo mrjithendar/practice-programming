@@ -18,7 +18,9 @@ spec:
   podSelector: { matchLabels: { app: practice-executor-api } }
   policyTypes: ["Ingress", "Egress"]
   ingress:
-    - from: [{ podSelector: { matchLabels: { app: jithendar-com } } }]
+    # The site's web pods and its background worker (jithendar.com Deployment jithendar-com-worker, moks-cms D-114), which
+    # collects the results nobody polled for.
+    - from: [{ podSelector: { matchExpressions: [{ key: app, operator: In, values: [jithendar-com, jithendar-com-worker] }] } }]
       ports: [{ port: 8080, protocol: TCP }]
   egress:
     # Shared Valkey (namespace redis): valkey-master:6379 is the master proxy on pod port 6380.
