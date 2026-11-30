@@ -46,10 +46,13 @@ assume Python.
 
 ## Setup (once)
 
-Secrets `MK4_CI_TOKEN`, `MK4_CI_APPLY_TOKEN`; variables `MK4_API_SERVER`,
-`MK4_CA_DATA`, `PRACTICE_EXECUTOR_DEPLOY`. `scripts/setup-ci-deployer.sh`, then `scripts/setup-ci-applier.sh`, set
-the cluster ones (`KUBE_CONTEXT=mk4`). They reuse the ServiceAccounts `github-ci-deployer` and `github-ci-applier`
-that jithendar.com sets up (and rotates) with its own scripts of the same names: run those first. First-time cluster steps: `setup-practice-runner.sh`.
+The deploy job reaches the Contabo k3s cluster through an SSH tunnel (`.github/actions/contabo-k3s-api`; its API only
+answers the administrators' addresses). Its secrets, `CONTABO_K3S_SSH_KEY`, `CONTABO_K3S_SSH_HOST`,
+`CONTABO_K3S_CA_DATA`, `CONTABO_K3S_CI_APPLY_TOKEN` and `CONTABO_K3S_CI_TOKEN`, are written here by
+mrjithendar/k8s-deployments → Actions → Contabo k3s CI access (`contabo-k3s/ci-access.yml` there). It uses the
+ServiceAccounts `github-ci-applier` and `github-ci-deployer` from jithendar.com's manifests. Variable
+`PRACTICE_EXECUTOR_DEPLOY=true` turns the deploy on. `scripts/setup-ci-deployer.sh` and `scripts/setup-ci-applier.sh`
+are mk4's (`MK4_*`). First-time cluster steps: `setup-practice-runner.sh`.
 
 ## License
 
