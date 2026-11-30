@@ -25,9 +25,11 @@ name: practice
 # Roll back: `scripts/ci-rollout.py ghcr.io/mrjithendar/practice-executor <earlier commit>`, or switch
 # execution off in a site's Admin → Python practice → Settings (instant).
 #
-# Secrets: MK4_CI_TOKEN and MK4_CI_APPLY_TOKEN;
-# variables MK4_API_SERVER, MK4_CA_DATA, PRACTICE_EXECUTOR_DEPLOY (set them with scripts/setup-ci-deployer.sh, then
-# scripts/setup-ci-applier.sh; the ServiceAccounts themselves are set up from jithendar.com).
+# Cluster: the Contabo k3s cluster, through an SSH tunnel (.github/actions/contabo-k3s-api: its API only answers the
+# administrators' addresses). Secrets CONTABO_K3S_SSH_KEY, CONTABO_K3S_SSH_HOST, CONTABO_K3S_CA_DATA,
+# CONTABO_K3S_CI_APPLY_TOKEN and CONTABO_K3S_CI_TOKEN are written here by mrjithendar/k8s-deployments → Actions →
+# Contabo k3s CI access (contabo-k3s/ci-access.yml; the ServiceAccounts come from jithendar.com). Variable
+# PRACTICE_EXECUTOR_DEPLOY = "true" turns the deploy on.
 
 on:
   workflow_dispatch:
@@ -181,19 +183,34 @@ jobs:
         with:
           version: v1.35.0
       - run: python -m pip install --quiet pyyaml==6.0.3
+      # One tunnel, two kubeconfigs: github-ci-applier applies, github-ci-deployer rolls out.
+      - name: Contabo k3s API through SSH (applier)
+        id: apply-access
+        uses: ./.github/actions/contabo-k3s-api
+        with:
+          ssh-key: ${{ secrets.CONTABO_K3S_SSH_KEY }}
+          ssh-host: ${{ secrets.CONTABO_K3S_SSH_HOST }}
+          ca-data: ${{ secrets.CONTABO_K3S_CA_DATA }}
+          token: ${{ secrets.CONTABO_K3S_CI_APPLY_TOKEN }}
+          namespace: jithendar
+          kubeconfig: ${{ runner.temp }}/kubeconfig-apply
+          export: "false"
+      - name: Contabo k3s API through SSH (deployer)
+        id: deploy-access
+        uses: ./.github/actions/contabo-k3s-api
+        with:
+          ssh-key: ${{ secrets.CONTABO_K3S_SSH_KEY }}
+          ssh-host: ${{ secrets.CONTABO_K3S_SSH_HOST }}
+          ca-data: ${{ secrets.CONTABO_K3S_CA_DATA }}
+          token: ${{ secrets.CONTABO_K3S_CI_TOKEN }}
+          namespace: jithendar
+          kubeconfig: ${{ runner.temp }}/kubeconfig-deploy
+          export: "false"
       - name: Apply the application objects
         env:
-          MK4_API_SERVER: ${{ vars.MK4_API_SERVER }}
-          MK4_CA_DATA: ${{ vars.MK4_CA_DATA }}
-          MK4_CI_APPLY_TOKEN: ${{ secrets.MK4_CI_APPLY_TOKEN }}
+          KUBECONFIG: ${{ steps.apply-access.outputs.kubeconfig }}
         run: |
           set -euo pipefail
-          for v in MK4_API_SERVER MK4_CA_DATA MK4_CI_APPLY_TOKEN; do
-            [[ -n "${!v}" ]] || { echo "::error::$v is not set; run scripts/setup-ci-applier.sh"; exit 1; }
-          done
-          export KUBECONFIG="$RUNNER_TEMP/kubeconfig-apply"
-          trap 'rm -f "$KUBECONFIG"' EXIT
-          (umask 077; perl -pe 's/\$\{(MK4_[A-Z_]+)\}/$ENV{$1}/g' .github/jithendar-ci-applier.yaml > "$KUBECONFIG")
           scripts/manifests.sh | python scripts/ci-app-manifests.py > "$RUNNER_TEMP/apply.yaml"
           kubectl get deployments,statefulsets -o json > "$RUNNER_TEMP/live.json"
           python scripts/keep-live-images.py "$RUNNER_TEMP/live.json" < "$RUNNER_TEMP/apply.yaml" > "$RUNNER_TEMP/apply.live.yaml"
@@ -203,12 +220,9 @@ jobs:
           kubectl apply -f "$RUNNER_TEMP/apply.live.yaml"
       - name: Roll out the executor, and the sites when the catalog changed
         env:
-          MK4_API_SERVER: ${{ vars.MK4_API_SERVER }}
-          MK4_CA_DATA: ${{ vars.MK4_CA_DATA }}
-          MK4_CI_TOKEN: ${{ secrets.MK4_CI_TOKEN }}
+          KUBECONFIG: ${{ steps.deploy-access.outputs.kubeconfig }}
         run: |
           set -euo pipefail
-          source scripts/lib/ci-kubeconfig.sh
           # --previous: nothing to rename; the executor image kept its name when it left moks-cms (2026-11-16).
           python3 scripts/ci-rollout.py "$REGISTRY/practice-executor" "$TAG"
           echo "- practice-executor → \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
@@ -222,3 +236,9 @@ jobs:
               *) exit "$rc" ;;
             esac
           fi
+      # The kubeconfigs hold the ServiceAccounts' tokens.
+      - name: Close the tunnel to the Contabo API
+        if: always()
+        run: |
+          pkill -f 'L 127.0.0.1:16443:' || true
+          rm -rf "$RUNNER_TEMP/kubeconfig-apply" "$RUNNER_TEMP/kubeconfig-deploy" "$RUNNER_TEMP/contabo-k3s-api"
