@@ -6,12 +6,15 @@ name: practice
 #
 # check   → every pull request and push: executor tests, the catalog is valid and up to date (every reference
 #           solution runs through the real sandbox runner), the manifests render, the scripts' own tests, shellcheck.
-# images  → a push to master (a merged pull request) or a manual run: build the arm64 images, smoke-test the sandbox
-#           (one job through the real runner, offline), push
+# build   → a push to master (a merged pull request) or a manual run, once per architecture on a native runner
+#           (arm64: ubuntu-24.04-arm for mk4, amd64: ubuntu-24.04 for Contabo k3s): build the images, smoke-test the
+#           sandbox (one job through the real runner, offline) and the catalog, push each as <commit>-<arch>.
+# images  → after both builds: join them (docker buildx imagetools) into multi-architecture tags, so every node pulls
+#           its own build, and check that each tag holds linux/amd64 and linux/arm64:
 #             ghcr.io/mrjithendar/practice-executor:<commit> and :latest
 #             ghcr.io/mrjithendar/practice-sandbox:<commit> and :latest (sandbox pods pull :latest)
 #             ghcr.io/mrjithendar/practice-catalog:latest (Dockerfile.catalog)
-#           to GitHub's container registry with the run's own GITHUB_TOKEN (no registry secret).
+#           on GitHub's container registry with the run's own GITHUB_TOKEN (no registry secret).
 # deploy  → after images, only when repository variable PRACTICE_EXECUTOR_DEPLOY is "true". First it checks that the
 #           three images can be pulled without a login (the cluster has no pull secret); if not, it changes nothing.
 #           1. apply the application objects of kubernetes/ (Deployments, Services, ConfigMaps, NetworkPolicies) as
@@ -75,11 +78,78 @@ jobs:
       - name: shellcheck
         run: shellcheck -x scripts/manifests.sh scripts/check-conflict-copies.sh scripts/create-practice-executor-secrets.sh scripts/lib/kube-context.sh scripts/lib/ci-kubeconfig.sh scripts/tests/kube-context.test.sh scripts/setup-ci-applier.sh scripts/setup-ci-deployer.sh
 
-  images:
+  # Once per architecture, each natively on a runner of that architecture: mk4 (Hetzner) nodes are arm64, the Contabo
+  # k3s nodes amd64, and an image without a node's architecture fails there with "exec format error". Each job builds,
+  # smoke-tests and pushes only <image>:<commit>-<arch>; `images` joins both into the tags the cluster pulls.
+  build:
     needs: check
     if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-24.04-arm
+    name: build (${{ matrix.arch }})
+    strategy:
+      # Nothing is published unless both pass, but a failure in one must not cancel the other halfway through a push.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    # One group per architecture: a single group would hold one architecture back as "pending" and let the next
+    # push's job replace it.
+    concurrency:
+      group: practice-build-${{ matrix.arch }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io/mrjithendar
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to GitHub's container registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build, smoke-test and push the executor and the sandbox
+        working-directory: executor
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_SHA:0:12}-$ARCH"
+          source_label="org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          docker build --platform "linux/$ARCH" --provenance=false --label "$source_label" -t "$REGISTRY/practice-executor:$tag" .
+          docker build --platform "linux/$ARCH" --provenance=false --label "$source_label" --build-arg PYTHON_VERSION=3.13 -t "$REGISTRY/practice-sandbox:$tag" sandbox
+          # Smoke test the sandbox image: run one job through the real runner, offline.
+          payload=$(python3 -c 'import base64,json; print(base64.b64encode(json.dumps({"nonce":"n","code":"def f(a):\n    return a*2\n","entrypoint":"f","tests":[{"id":"t0","args":[21]}],"limits":{"per_test_seconds":2,"total_seconds":5,"memory_mb":128,"output_bytes":1024}}).encode()).decode())')
+          docker run --rm --network none --read-only --tmpfs /tmp -e JOB_PAYLOAD="$payload" "$REGISTRY/practice-sandbox:$tag" | grep -q '"output": 42'
+          for image in practice-sandbox practice-executor; do
+            docker push --quiet "$REGISTRY/$image:$tag"
+            echo "- $REGISTRY/$image:$tag ($(docker inspect --format '{{index .RepoDigests 0}}' "$REGISTRY/$image:$tag"))" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Build, smoke-test and push the catalog
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_SHA:0:12}-$ARCH"
+          docker build --platform "linux/$ARCH" --provenance=false -f Dockerfile.catalog \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$REGISTRY/practice-catalog:$tag" .
+          out="$(mktemp -d)"; chmod 777 "$out"
+          docker run --rm -v "$out:/mnt/practice" "$REGISTRY/practice-catalog:$tag"
+          python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); assert c["problems"], "no problems"; print(len(c["problems"]), "problems")' "$out/python/catalog.generated.json"
+          docker push --quiet "$REGISTRY/practice-catalog:$tag"
+          echo "- $REGISTRY/practice-catalog:$tag (commit $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+
+  # Joins both `build` jobs' images into multi-architecture tags (an image index), so each node pulls the build for its
+  # own CPU. Registry-side only (docker buildx imagetools): nothing is rebuilt. The <commit>-arm64 and <commit>-amd64
+  # tags stay in the registry: each names one architecture's build.
+  images:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
     concurrency:
       group: practice-images
       cancel-in-progress: false
@@ -100,26 +170,38 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-      - name: Build and push the executor and the sandbox
+      - name: Join both architectures under the release tags
         id: push
-        working-directory: executor
         # Two tags for one image: <commit> is this release's own tag and what the Deployments will run; latest names
-        # the newest release (sandbox pods use it).
+        # the newest release (sandbox pods use it). The catalog is published as latest only.
         run: |
           set -euo pipefail
           tag="${GITHUB_SHA:0:12}"
-          source_label="org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          docker build --platform linux/arm64 --provenance=false --label "$source_label" -t "$REGISTRY/practice-executor:$tag" -t "$REGISTRY/practice-executor:latest" .
-          docker build --platform linux/arm64 --provenance=false --label "$source_label" --build-arg PYTHON_VERSION=3.13 -t "$REGISTRY/practice-sandbox:$tag" -t "$REGISTRY/practice-sandbox:latest" sandbox
-          # Smoke test the sandbox image: run one job through the real runner, offline.
-          payload=$(python3 -c 'import base64,json; print(base64.b64encode(json.dumps({"nonce":"n","code":"def f(a):\n    return a*2\n","entrypoint":"f","tests":[{"id":"t0","args":[21]}],"limits":{"per_test_seconds":2,"total_seconds":5,"memory_mb":128,"output_bytes":1024}}).encode()).decode())')
-          docker run --rm --network none --read-only --tmpfs /tmp -e JOB_PAYLOAD="$payload" "$REGISTRY/practice-sandbox:$tag" | grep -q '"output": 42'
           for image in practice-sandbox practice-executor; do
-            docker push --quiet "$REGISTRY/$image:$tag"
-            docker push --quiet "$REGISTRY/$image:latest"
-            echo "- $REGISTRY/$image:$tag and :latest ($(docker inspect --format '{{index .RepoDigests 0}}' "$REGISTRY/$image:latest"))" >> "$GITHUB_STEP_SUMMARY"
+            docker buildx imagetools create -t "$REGISTRY/$image:$tag" "$REGISTRY/$image:$tag-arm64" "$REGISTRY/$image:$tag-amd64"
+            docker buildx imagetools create -t "$REGISTRY/$image:latest" "$REGISTRY/$image:$tag"
+            echo "- $REGISTRY/$image:$tag and :latest, linux/arm64 + linux/amd64 ($(docker buildx imagetools inspect --format '{{json .Manifest}}' "$REGISTRY/$image:$tag" | jq -r .digest))" >> "$GITHUB_STEP_SUMMARY"
           done
+          docker buildx imagetools create -t "$REGISTRY/practice-catalog:latest" "$REGISTRY/practice-catalog:$tag-arm64" "$REGISTRY/practice-catalog:$tag-amd64"
+          echo "- $REGISTRY/practice-catalog:latest, linux/arm64 + linux/amd64 (commit $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # A tag with one architecture only would show up later, as "exec format error" in a pod on the other kind of node.
+      - name: Check that every tag holds both architectures
+        env:
+          TAG: ${{ steps.push.outputs.tag }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for ref in "practice-executor:$TAG" practice-executor:latest "practice-sandbox:$TAG" practice-sandbox:latest practice-catalog:latest; do
+            platforms="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$REGISTRY/$ref" |
+              jq -r '[.manifests[]?.platform | select(. != null and .os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(" ")')"
+            echo "$REGISTRY/$ref: ${platforms:-none}"
+            if [[ "$platforms" != "linux/amd64 linux/arm64" ]]; then
+              echo "::error::$REGISTRY/$ref holds '${platforms:-no platform list}', not linux/amd64 and linux/arm64"
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Did the catalog change?
         id: catalog
         env:
@@ -132,17 +214,6 @@ jobs:
             git diff --quiet "$BEFORE" "$GITHUB_SHA" -- 'problems/*/catalog.generated.json' Dockerfile.catalog && changed=false
           fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
-      - name: Build and push the catalog
-        run: |
-          set -euo pipefail
-          docker build --platform linux/arm64 --provenance=false -f Dockerfile.catalog \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$REGISTRY/practice-catalog:latest" .
-          out="$(mktemp -d)"; chmod 777 "$out"
-          docker run --rm -v "$out:/mnt/practice" "$REGISTRY/practice-catalog:latest"
-          python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); assert c["problems"], "no problems"; print(len(c["problems"]), "problems")' "$out/python/catalog.generated.json"
-          docker push --quiet "$REGISTRY/practice-catalog:latest"
-          echo "- $REGISTRY/practice-catalog:latest (commit $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: images
