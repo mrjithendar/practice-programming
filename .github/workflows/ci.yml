@@ -18,7 +18,10 @@ name: practice
 # deploy  → after images, only when repository variable PRACTICE_EXECUTOR_DEPLOY is "true". First it checks that the
 #           three images can be pulled without a login (the cluster has no pull secret); if not, it changes nothing.
 #           1. apply the application objects of kubernetes/ (Deployments, Services, ConfigMaps, NetworkPolicies) as
-#              ServiceAccount jithendar/github-ci-applier, keeping the image each workload runs (keep-live-images.py).
+#              ServiceAccount jithendar/github-ci-applier, keeping the image each workload runs (keep-live-images.py),
+#              with the Kubernetes API NetworkPolicies (label kube-api-egress) pointed at the cluster's live API server
+#              address (scripts/kube-api-egress.py: EndpointSlice default/kubernetes; reading it needs ClusterRole
+#              github-ci-applier-kube-api from jithendar.com's kubernetes/85-ci-applier.yaml).
 #              RuntimeClass, admission policies, RBAC, quotas and Secrets stay with a person (setup-practice-runner.sh).
 #           2. point both executor Deployments at practice-executor:<commit> and wait (scripts/ci-rollout.py), as
 #              ServiceAccount jithendar/github-ci-deployer.
@@ -283,6 +286,8 @@ jobs:
         run: |
           set -euo pipefail
           scripts/manifests.sh | python scripts/ci-app-manifests.py > "$RUNNER_TEMP/apply.yaml"
+          # The API server's address belongs to the cluster, not to Git: write the live one into the policies that allow it.
+          python scripts/kube-api-egress.py "$RUNNER_TEMP/apply.yaml"
           kubectl get deployments,statefulsets -o json > "$RUNNER_TEMP/live.json"
           python scripts/keep-live-images.py "$RUNNER_TEMP/live.json" < "$RUNNER_TEMP/apply.yaml" > "$RUNNER_TEMP/apply.live.yaml"
           kubectl apply --dry-run=server -f "$RUNNER_TEMP/apply.live.yaml" > /dev/null

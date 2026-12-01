@@ -39,13 +39,25 @@ spec:
     # Shared Valkey (namespace redis): valkey-master:6379 is the master proxy on pod port 6380.
     - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: redis } }, podSelector: { matchLabels: { app.kubernetes.io/name: valkey } } }]
       ports: [{ port: 6379, protocol: TCP }, { port: 6380, protocol: TCP }]
-    # Kubernetes API server: the in-cluster service (10.96.0.1:443) and the node address it forwards to
-    # (192.168.49.2:8443 on mk4). Private ranges only: without a destination this rule let the dispatcher, the one
-    # workload that creates pods from visitors' requests, open TLS connections to any host on the internet.
-    - to:
-        - ipBlock: { cidr: 10.0.0.0/8 }
-        - ipBlock: { cidr: 172.16.0.0/12 }
-        - ipBlock: { cidr: 192.168.0.0/16 }
-      ports: [{ port: 443, protocol: TCP }, { port: 8443, protocol: TCP }, { port: 6443, protocol: TCP }]
     - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
       ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+# The dispatcher to the Kubernetes API server (it lists, creates and deletes sandbox pods). A policy sees the API's
+# address after the Service address is translated: the control plane's own address and port, which belong to the
+# cluster, not to Git. The private ranges that fitted mk4 blocked it on Contabo, where the API server is the master's
+# public IP (2026-11-30: CrashLoopBackOff, httpx.ConnectError listing its pods). So this policy holds only that rule, and
+# every deploy replaces it with the live address from EndpointSlice default/kubernetes (scripts/kube-api-egress.py,
+# label kube-api-egress): only the API server, never any other host. The address below is the Contabo master's, for
+# a manual apply.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: practice-dispatcher-kube-api
+  namespace: jithendar
+  labels: { kube-api-egress: "true" }
+spec:
+  podSelector: { matchLabels: { app: practice-dispatcher } }
+  policyTypes: ["Egress"]
+  egress:
+    - to: [{ ipBlock: { cidr: 77.216.153.132/32 } }]
+      ports: [{ port: 6443, protocol: TCP }]
