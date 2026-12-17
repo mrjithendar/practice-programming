@@ -5,6 +5,7 @@ import base64
 import json
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -359,3 +360,134 @@ def test_malformed_traceparent_is_ignored():
     assert trace_id_of(R("00-" + "0" * 32 + "-00f067aa0ba902b7-01")) is None
     assert trace_id_of(R('00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01","level":"error')) is None
     assert trace_id_of(R("garbage")) is None
+
+
+# --- a slow or unreachable Valkey does not stop the dispatcher (KAN-188 defect D1) ------------------------------
+
+
+def test_redis_client_waits_longer_than_the_blocking_take_and_retries_only_broken_connections():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    from app import redis_client
+
+    r = redis_client.connect("redis://valkey.example:6379/3")
+    kw = r.connection_pool.connection_kwargs
+    # redis-py's default is 5s, which a slow Valkey reply to BLMOVE (2s block) exceeded.
+    assert kw["socket_timeout"] == redis_client.SOCKET_TIMEOUT > 2.0 + 5.0
+    assert kw["socket_connect_timeout"] == redis_client.CONNECT_TIMEOUT
+    assert kw["socket_keepalive"] is True and kw["health_check_interval"] == redis_client.HEALTH_CHECK_INTERVAL
+    retry = kw["retry"]
+    assert retry._retries == redis_client.CONNECTION_RETRIES
+    # A timeout is never repeated: the server may already have run the command.
+    assert RedisConnectionError in retry._supported_errors and RedisTimeoutError not in retry._supported_errors
+
+
+class FlakyQueue:
+    """A queue whose Redis calls fail the first `failures` times, like a Valkey that answers too late."""
+
+    def __init__(self, stopping: asyncio.Event, failures: int):
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+
+        self.stopping = stopping
+        self.failures = failures
+        self.calls = 0
+        self.error = RedisTimeoutError("Timeout reading from valkey-master.redis.svc.cluster.local:6379")
+
+    async def _maybe_fail(self):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise self.error
+
+    async def take(self, timeout: float = 2.0):
+        await self._maybe_fail()
+        self.stopping.set()
+        return None
+
+    async def heartbeat(self, dispatcher_id: str) -> None:
+        await self._maybe_fail()
+
+    async def reap(self):
+        self.stopping.set()
+        return []
+
+
+def test_worker_keeps_running_through_redis_timeouts(monkeypatch):
+    from app import dispatcher
+
+    events = []
+    monkeypatch.setattr(dispatcher, "audit", lambda event, **f: events.append((event, f)))
+    monkeypatch.setattr(dispatcher, "backoff", lambda failures: 0)
+
+    async def go():
+        stopping = asyncio.Event()
+        q = FlakyQueue(stopping, failures=3)
+        await asyncio.wait_for(dispatcher.worker(q, None, stopping), timeout=5)
+        return q
+
+    q = asyncio.run(go())
+    # Three timeouts, then a normal take: the worker returned only because it was asked to stop.
+    assert q.calls == 4
+    assert [f["failures"] for e, f in events if e == "redis.unavailable"] == [1, 2, 3]
+    assert all(f["where"] == "worker" and f["error"] == "TimeoutError" for e, f in events)
+
+
+def test_a_result_that_cannot_be_saved_leaves_the_job_to_the_reaper(redis, monkeypatch):
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    from app import dispatcher
+
+    events = []
+    monkeypatch.setattr(dispatcher, "audit", lambda event, **f: events.append((event, f)))
+    monkeypatch.setattr(dispatcher, "backoff", lambda failures: 0)
+    s = settings(max_attempts=2, lease_seconds=120)
+    q = JobQueue(redis, s)
+    stopping = asyncio.Event()
+
+    async def broken(*a, **k):
+        stopping.set()
+        raise RedisTimeoutError("Timeout reading from valkey-master.redis.svc.cluster.local:6379")
+
+    monkeypatch.setattr(q, "complete", broken)
+    monkeypatch.setattr(q, "fail", broken)
+
+    async def go():
+        view, _ = await q.submit(req())
+        await asyncio.wait_for(dispatcher.worker(q, LocalBackend(s), stopping), timeout=30)
+        # The job still holds its lease; once it runs out, the reaper hands it back to the queue.
+        assert await redis.zscore("px:leases", view.id) is not None
+        requeued = await JobQueue(redis, s).reap(now=time.time() + 600)
+        assert requeued == [view.id]
+        assert (await q.get(view.id)).status == "queued"
+
+    asyncio.run(go())
+    assert any(e == "redis.unavailable" and f["where"] == "worker" for e, f in events)
+
+
+def test_housekeeping_keeps_running_through_redis_timeouts(monkeypatch):
+    from app import dispatcher
+
+    events = []
+    monkeypatch.setattr(dispatcher, "audit", lambda event, **f: events.append((event, f)))
+
+    class Backend:
+        async def cleanup(self):
+            return 0
+
+    async def go():
+        stopping = asyncio.Event()
+        q = FlakyQueue(stopping, failures=1)
+        monkeypatch.setattr(dispatcher, "pause", lambda stopping, seconds: asyncio.sleep(0))
+        await asyncio.wait_for(dispatcher.housekeeping(q, Backend(), "d1", stopping), timeout=5)
+        return q
+
+    q = asyncio.run(go())
+    assert q.calls == 2
+    assert [f["where"] for e, f in events if e == "redis.unavailable"] == ["housekeeping"]
+
+
+def test_backoff_grows_and_is_capped():
+    from app import dispatcher
+
+    assert [dispatcher.backoff(n) for n in (1, 2, 3, 4)] == [1.0, 2.0, 4.0, 8.0]
+    assert dispatcher.backoff(50) == dispatcher.BACKOFF_CAP

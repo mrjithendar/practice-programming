@@ -6,6 +6,10 @@ Dispatcher: takes jobs from the Redis queue and runs each one in a fresh sandbox
 Runs EXECUTOR_DISPATCHER_CONCURRENCY jobs at a time. Each running job's lease is renewed every few seconds;
 if this process dies, another dispatcher's reaper requeues the job (at most EXECUTOR_MAX_ATTEMPTS runs in
 total). Orphaned sandbox pods are deleted by the cleanup loop.
+
+A Redis timeout or lost connection does not stop the process: the loop that hit it logs redis.unavailable, waits
+(1s, 2s, 4s ... up to 15s) and tries again. A job whose result could not be written keeps its lease until it runs out,
+and the reaper then requeues it, as if its dispatcher had died (KAN-188 defect D1).
 """
 
 from __future__ import annotations
@@ -17,13 +21,31 @@ import socket
 import time
 from typing import Any
 
-from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from . import config
 from .backends import Backend, JobCancelled, make_backend
 from .main import audit
 from .protocol import InfraError, PayloadTooLarge
 from .queue import JobQueue
+from .redis_client import connect
+
+# What a slow or unreachable Valkey raises. Anything else is a bug and still stops the process.
+REDIS_ERRORS = (RedisConnectionError, RedisTimeoutError)
+BACKOFF_CAP = 15.0
+
+
+def backoff(failures: int) -> float:
+    return min(2.0 ** max(failures - 1, 0), BACKOFF_CAP)
+
+
+async def pause(stopping: asyncio.Event, seconds: float) -> None:
+    """Sleep, but wake at once when the dispatcher is stopping."""
+    try:
+        await asyncio.wait_for(stopping.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        pass
 
 
 def summarize(result: dict[str, Any]) -> dict[str, Any]:
@@ -40,7 +62,11 @@ async def run_one(queue: JobQueue, backend: Backend, job_id: str, req, attempt: 
 
     async def renew() -> None:
         while not stop_renew.is_set():
-            wanted["value"] = await queue.renew(job_id)
+            try:
+                wanted["value"] = await queue.renew(job_id)
+            except REDIS_ERRORS as exc:
+                # Keep running: the lease lasts longer than one missed renewal.
+                audit("redis.unavailable", where="renew", job=job_id, error=type(exc).__name__)
             try:
                 await asyncio.wait_for(stop_renew.wait(), timeout=5)
             except asyncio.TimeoutError:
@@ -72,32 +98,41 @@ async def run_one(queue: JobQueue, backend: Backend, job_id: str, req, attempt: 
 
 
 async def worker(queue: JobQueue, backend: Backend, stopping: asyncio.Event) -> None:
+    failures = 0
     while not stopping.is_set():
-        taken = await queue.take(timeout=2.0)
-        if taken:
-            await run_one(queue, backend, *taken)
+        try:
+            taken = await queue.take(timeout=2.0)
+            if taken:
+                await run_one(queue, backend, *taken)
+        except REDIS_ERRORS as exc:
+            failures += 1
+            wait = backoff(failures)
+            audit("redis.unavailable", where="worker", error=type(exc).__name__, failures=failures, retry_in=wait)
+            await pause(stopping, wait)
+            continue
+        failures = 0
 
 
 async def housekeeping(queue: JobQueue, backend: Backend, dispatcher_id: str, stopping: asyncio.Event) -> None:
     last_cleanup = 0.0
     while not stopping.is_set():
-        await queue.heartbeat(dispatcher_id)
-        for job_id in await queue.reap():
-            audit("job.lease_expired", job=job_id)
+        try:
+            await queue.heartbeat(dispatcher_id)
+            for job_id in await queue.reap():
+                audit("job.lease_expired", job=job_id)
+        except REDIS_ERRORS as exc:
+            audit("redis.unavailable", where="housekeeping", error=type(exc).__name__)
         if time.monotonic() - last_cleanup > 60:
             last_cleanup = time.monotonic()
             removed = await backend.cleanup()
             if removed:
                 audit("sandbox.cleanup", removed=removed)
-        try:
-            await asyncio.wait_for(stopping.wait(), timeout=10)
-        except asyncio.TimeoutError:
-            pass
+        await pause(stopping, 10)
 
 
 async def main() -> None:
     s = config.load()
-    redis = Redis.from_url(s.redis_url)
+    redis = connect(s.redis_url)
     queue = JobQueue(redis, s)
     backend = make_backend(s)
     dispatcher_id = f"{socket.gethostname()}-{os.getpid()}"
