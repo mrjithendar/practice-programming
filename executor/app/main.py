@@ -31,6 +31,7 @@ from redis.asyncio import Redis
 from . import config
 from .models import JobRequest, JobView
 from .queue import JobQueue, Rejected
+from .redis_client import connect
 
 
 def audit(event: str, **fields: Any) -> None:
@@ -52,7 +53,7 @@ def create_app(settings: config.Settings | None = None, redis: Redis | None = No
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.redis = redis or Redis.from_url(s.redis_url)
+        app.state.redis = redis or connect(s.redis_url)
         app.state.queue = JobQueue(app.state.redis, s)
         yield
         if redis is None:
